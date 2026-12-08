@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "hitl-governance-server": {
+      "command": "python",
+      "args": ["C:\\path\\to\\mcp-hitl-server\\src\\server.py"],
+      "env": {
+        "PYTHONPATH": "C:\\path\\to\\mcp-hitl-server",
+        "MCP_TRANSPORT": "stdio",
+        "HITL_MODE": "web",
+        "ENABLE_DASHBOARD": "true",
+        "DASHBOARD_PORT": "8080"
+      }
+    }
+  }
+}

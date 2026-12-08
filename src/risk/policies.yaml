@@ -1,0 +1,123 @@
+# Risk Policy Registry
+# =====================
+# Maps each tool name to its base risk tier and optional contextual escalation rules.
+#
+# Risk tiers: LOW | MODERATE | HIGH
+#
+# Escalation rule format:
+#   field: argument field name to inspect
+#   condition: "equals" | "gt" | "contains"
+#   value: the threshold value
+#   escalate_to: the new risk tier if condition matches
+#   reason: human-readable explanation surfaced in HITL prompts & audit logs
+
+tools:
+
+  # ── GitHub ──────────────────────────────────────────────────────────────────
+  github_list_branches:
+    base_risk: LOW
+    description: "Lists branches in a GitHub repository (read-only)"
+
+  github_get_repo_info:
+    base_risk: LOW
+    description: "Returns metadata about a GitHub repository (read-only)"
+
+  github_list_commits:
+    base_risk: LOW
+    description: "Returns recent commits from a branch (read-only)"
+
+  github_create_issue:
+    base_risk: MODERATE
+    description: "Creates a new issue in a GitHub repository (state mutation)"
+
+  github_merge_pull_request:
+    base_risk: HIGH
+    description: "Merges a pull request — irreversible code change"
+
+  # ── Database ─────────────────────────────────────────────────────────────────
+  database_list_tables:
+    base_risk: LOW
+    description: "Lists user-created tables in the database (read-only)"
+
+  database_select:
+    base_risk: LOW
+    description: "Runs a read-only SELECT query against the database"
+    escalation_rules:
+      - field: environment
+        condition: equals
+        value: production
+        escalate_to: HIGH
+        reason: "Read query targeting PRODUCTION database — elevated scrutiny required"
+      - field: max_rows
+        condition: gt
+        value: 500
+        escalate_to: MODERATE
+        reason: "Large result set (>500 rows) — potential data exfiltration concern"
+
+  database_write:
+    base_risk: MODERATE
+    description: "Executes INSERT/UPDATE/DELETE against the database"
+    escalation_rules:
+      - field: environment
+        condition: equals
+        value: production
+        escalate_to: HIGH
+        reason: "Write operation targeting PRODUCTION database"
+      - field: affected_rows_estimate
+        condition: gt
+        value: 10
+        escalate_to: HIGH
+        reason: "Bulk write operation affecting >10 rows"
+
+  # ── Notion ───────────────────────────────────────────────────────────────────
+  notion_read_page:
+    base_risk: LOW
+    description: "Reads a Notion knowledge-base page and its blocks (read-only)"
+
+  notion_append_block:
+    base_risk: MODERATE
+    description: "Appends structured content blocks to a Notion page"
+
+  # ── Slack ────────────────────────────────────────────────────────────────────
+  slack_list_channels:
+    base_risk: LOW
+    description: "Lists Slack channels in the workspace (read-only)"
+
+  slack_post_message:
+    base_risk: MODERATE
+    description: "Posts a message to a Slack channel"
+    escalation_rules:
+      - field: is_announcement
+        condition: equals
+        value: true
+        escalate_to: HIGH
+        reason: "Broadcast announcement message — impacts wide audience"
+      - field: channel
+        condition: contains
+        value: announcement
+        escalate_to: HIGH
+        reason: "Message targets an announcements channel"
+      - field: channel
+        condition: equals
+        value: general
+        escalate_to: HIGH
+        reason: "Message targets #general workspace channel"
+
+  # ── AWS ──────────────────────────────────────────────────────────────────────
+  aws_list_s3_buckets:
+    base_risk: LOW
+    description: "Lists S3 buckets in the AWS account (read-only)"
+
+  aws_describe_ec2_instances:
+    base_risk: LOW
+    description: "Describes EC2 instances in a region (read-only)"
+    escalation_rules:
+      - field: environment
+        condition: equals
+        value: production
+        escalate_to: MODERATE
+        reason: "Inspecting PRODUCTION AWS EC2 infrastructure"
+
+  aws_terminate_ec2_instance:
+    base_risk: HIGH
+    description: "Terminates an AWS EC2 instance — destructive infrastructure action"

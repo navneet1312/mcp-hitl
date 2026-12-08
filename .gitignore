@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Environment
+.env
+*.env
+.venv/
+venv/
+
+# OS / Logs
+.DS_Store
+Thumbs.db
+*.log
+
+# Database (audit log — do not commit)
+data/*.db
+data/*.db-shm
+data/*.db-wal
+
+# Build
+dist/
+build/
+*.egg-info/
+
