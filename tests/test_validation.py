@@ -48,6 +48,8 @@ class TestDatabaseSchemas:
     def test_valid_select(self):
         m = DatabaseSelectInput(query="SELECT * FROM users", max_rows=10)
         assert m.max_rows == 10
+        # Environment must NOT be an LLM-controllable schema field
+        assert "environment" not in DatabaseSelectInput.model_fields
 
     def test_non_select_rejected(self):
         with pytest.raises(ValidationError) as exc_info:
@@ -58,6 +60,12 @@ class TestDatabaseSchemas:
         with pytest.raises(ValidationError):
             DatabaseSelectInput(query="SELECT 1; DROP TABLE users;--")
 
+    def test_restricted_audit_table_blocked(self):
+        with pytest.raises(ValidationError, match="restricted"):
+            DatabaseSelectInput(query="SELECT * FROM audit_log")
+        with pytest.raises(ValidationError, match="restricted"):
+            DatabaseWriteInput(query="DELETE FROM audit_log")
+
     def test_max_rows_out_of_bounds(self):
         with pytest.raises(ValidationError):
             DatabaseSelectInput(query="SELECT 1", max_rows=9999)
@@ -65,6 +73,7 @@ class TestDatabaseSchemas:
     def test_valid_write(self):
         m = DatabaseWriteInput(query="INSERT INTO logs (msg) VALUES ('test')")
         assert m.affected_rows_estimate == 1
+        assert "environment" not in DatabaseWriteInput.model_fields
 
     def test_ddl_in_write_rejected(self):
         with pytest.raises(ValidationError):
@@ -91,6 +100,7 @@ class TestNotionSlackAwsSchemas:
     def test_invalid_aws_region_rejected(self):
         with pytest.raises(ValidationError):
             AwsDescribeEc2Input(region="mars-central-1")
+        assert "environment" not in AwsDescribeEc2Input.model_fields
 
     def test_invalid_ec2_instance_id_rejected(self):
         with pytest.raises(ValidationError):
@@ -99,7 +109,7 @@ class TestNotionSlackAwsSchemas:
     def test_valid_ec2_terminate_input(self):
         m = AwsTerminateEc2Input(
             instance_id="i-0abc123def4567890",
-            environment="production",
             reason="Decommissioning zombie node",
         )
         assert m.instance_id == "i-0abc123def4567890"
+        assert "environment" not in AwsTerminateEc2Input.model_fields

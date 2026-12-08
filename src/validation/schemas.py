@@ -110,6 +110,8 @@ _DISALLOWED_AST_TYPES = tuple(
     if t is not None
 )
 
+_RESTRICTED_TABLES = {"audit_log", "sqlite_master", "sqlite_schema", "pg_shadow", "pg_authid"}
+
 
 def _parse_single_sql_ast(sql: str) -> exp.Expression:
     """Parse SQL with sqlglot and reject syntax errors or multi-statement payloads."""
@@ -126,10 +128,16 @@ def _parse_single_sql_ast(sql: str) -> exp.Expression:
     return non_empty[0]
 
 
+def _check_restricted_tables(ast: exp.Expression) -> None:
+    for tbl in ast.find_all(exp.Table):
+        name = (tbl.name or "").strip().lower()
+        if name in _RESTRICTED_TABLES:
+            raise ValueError(f"Access to restricted system/audit table '{name}' is prohibited.")
+
+
 class DatabaseSelectInput(BaseModel):
     """Schema for read-only SELECT queries validated at the SQL AST level."""
     query: str = Field(..., min_length=8, max_length=4096, description="A single SELECT SQL query")
-    environment: Environment = Field(default=Environment.development)
     max_rows: int = Field(default=100, ge=1, le=1000)
 
     @field_validator("query")
@@ -143,13 +151,13 @@ class DatabaseSelectInput(BaseModel):
                 raise ValueError(
                     f"Query contains disallowed SQL AST operation ({type(node).__name__})."
                 )
+        _check_restricted_tables(ast)
         return v
 
 
 class DatabaseWriteInput(BaseModel):
     """Schema for single-statement INSERT / UPDATE / DELETE operations."""
     query: str = Field(..., min_length=10, max_length=4096)
-    environment: Environment = Field(default=Environment.development)
     affected_rows_estimate: int = Field(
         default=1,
         ge=1,
@@ -166,6 +174,7 @@ class DatabaseWriteInput(BaseModel):
                 "Only single-statement INSERT, UPDATE, or DELETE queries are permitted; "
                 "DROP / TRUNCATE / DDL statements are blocked."
             )
+        _check_restricted_tables(ast)
         return v
 
 
@@ -245,7 +254,6 @@ class AwsListS3BucketsInput(BaseModel):
 class AwsDescribeEc2Input(BaseModel):
     region: str = Field(default="us-east-1", description="AWS region")
     instance_ids: list[str] = Field(default_factory=list, max_length=20)
-    environment: Environment = Field(default=Environment.development)
 
     @field_validator("region")
     @classmethod
@@ -267,7 +275,6 @@ class AwsDescribeEc2Input(BaseModel):
 class AwsTerminateEc2Input(BaseModel):
     region: str = Field(default="us-east-1", description="AWS region")
     instance_id: str = Field(..., description="EC2 instance ID to terminate (e.g. i-0abc123def4567890)")
-    environment: Environment = Field(default=Environment.development)
     reason: str = Field(..., min_length=5, max_length=500, description="Operational justification for termination")
 
     @field_validator("region")

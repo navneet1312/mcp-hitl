@@ -12,8 +12,9 @@ Supports pluggable approval channels via HITL_MODE:
   - "slack" : Sends interactive Block Kit card to Slack + awaits webhook callback
   - "cli"   : Prompts in the terminal (stderr-safe)
 
-When REDIS_URL is configured, pending requests & decisions are also synced via
-Redis Pub/Sub so distributed workers can resolve approvals.
+When REDIS_URL is configured, pending requests live in Redis and ANY worker
+can inspect `list_pending_dicts()` and call `await resolve(...)` to unblock
+another worker's suspended call via Redis Pub/Sub.
 """
 
 from __future__ import annotations
@@ -139,6 +140,13 @@ class ApprovalManager:
             risk_result=result,
         )
         self._requests[approval_id] = request
+
+        # Subscribe to Redis Pub/Sub BEFORE saving PENDING state so fast cross-worker
+        # approvals cannot race ahead of subscription.
+        pubsub = None
+        if self._state_store.backend == "redis" and self._custom_handler is None and self._mode != "cli":
+            pubsub = await self._state_store.subscribe_decision(approval_id)
+
         await self._state_store.save(approval_id, request.to_dict())
 
         logger.info(
@@ -173,7 +181,7 @@ class ApprovalManager:
                 request, approved=approved, reason=reason, approver_id="terminal_operator"
             )
 
-        # 3. Asynchronous Web Dashboard / Slack / Redis PubSub mode
+        # 3. Asynchronous Web Dashboard / Slack / Multi-worker Redis PubSub mode
         loop = asyncio.get_running_loop()
         future: asyncio.Future[tuple[bool, str, str]] = loop.create_future()
         self._futures[approval_id] = future
@@ -182,11 +190,10 @@ class ApprovalManager:
             await self._slack.send_approval_request(request)
 
         try:
-            if self._state_store.backend == "redis":
-                # Race local future vs distributed Redis Pub/Sub decision
+            if pubsub is not None:
                 local_task = asyncio.shield(future)
                 redis_task = asyncio.create_task(
-                    self._state_store.wait_for_redis_decision(approval_id, self._timeout)
+                    self._state_store.wait_for_decision(pubsub, approval_id, self._timeout)
                 )
                 done, pending = await asyncio.wait(
                     {local_task, redis_task},
@@ -197,10 +204,7 @@ class ApprovalManager:
                     p.cancel()
                 if not done:
                     raise asyncio.TimeoutError
-                winner = next(iter(done)).result()
-                if winner is None:
-                    raise asyncio.TimeoutError
-                approved, reason, approver_id = winner
+                approved, reason, approver_id = next(iter(done)).result()
             else:
                 approved, reason, approver_id = await asyncio.wait_for(
                     future, timeout=self._timeout
@@ -213,7 +217,7 @@ class ApprovalManager:
         finally:
             self._futures.pop(approval_id, None)
 
-    def resolve(
+    async def resolve(
         self,
         approval_id: str,
         *,
@@ -222,26 +226,34 @@ class ApprovalManager:
         approver_id: str = "web_operator",
     ) -> bool:
         """
-        Resolve a pending approval request from an external callback
-        (Web Dashboard button, Slack webhook, or test harness).
+        Resolve a pending approval request locally OR across workers via Redis.
+        Returns True if a PENDING request existed (locally or in Redis) and was resolved.
         """
-        req = self._requests.get(approval_id)
-        future = self._futures.get(approval_id)
-        if req is None or req.state != ApprovalState.PENDING:
-            return False
-
         default_reason = (
             f"Approved by {approver_id}." if approved else f"Rejected by {approver_id}."
         )
         final_reason = reason.strip() or default_reason
 
-        if self._state_store.backend == "redis":
-            asyncio.create_task(
-                self._state_store.publish_decision(
-                    approval_id, approved=approved, reason=final_reason, approver_id=approver_id
-                )
-            )
+        req = self._requests.get(approval_id)
+        future = self._futures.get(approval_id)
 
+        if self._state_store.backend == "redis":
+            if req is not None and req.state != ApprovalState.PENDING:
+                return False
+            resolved_at_iso = datetime.now(timezone.utc).isoformat()
+            ok = await self._state_store.resolve_and_publish(
+                approval_id,
+                approved=approved,
+                reason=final_reason,
+                approver_id=approver_id,
+                resolved_at_iso=resolved_at_iso,
+            )
+            if ok and future is not None and not future.done():
+                future.set_result((approved, final_reason, approver_id))
+            return ok
+
+        if req is None or req.state != ApprovalState.PENDING:
+            return False
         if future is not None and not future.done():
             future.set_result((approved, final_reason, approver_id))
             return True
@@ -276,6 +288,16 @@ class ApprovalManager:
 
     def get_all_requests(self) -> list[ApprovalRequest]:
         return sorted(self._requests.values(), key=lambda r: r.created_at, reverse=True)
+
+    async def list_pending_dicts(self) -> list[dict[str, Any]]:
+        if self._state_store.backend == "redis":
+            return await self._state_store.list_pending()
+        return [r.to_dict() for r in self.get_pending_requests()]
+
+    async def list_recent_dicts(self, limit: int = 20) -> list[dict[str, Any]]:
+        if self._state_store.backend == "redis":
+            return await self._state_store.list_recent(limit=limit)
+        return [r.to_dict() for r in self.get_all_requests()[:limit]]
 
     async def close(self) -> None:
         await self._state_store.close()

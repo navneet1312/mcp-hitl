@@ -1,19 +1,24 @@
 """
 Audit Logger (Stage 6: Tamper-Evident Compliance)
 ==================================================
-Supports SQLite (aiosqlite, default) and PostgreSQL (asyncpg via DATABASE_URL).
+Strictly isolated from the business DB (`AUDIT_DATABASE_URL` / `AUDIT_SQLITE_DB_PATH`).
 
 Features:
   - Recursive secret redaction (tokens, passwords, API keys, etc.)
-  - SHA-256 hash chaining (`prev_hash` -> `entry_hash`) across every row
-    so post-hoc edits or deletions can be detected via `verify_integrity()`
-  - Filtered queries and summary metrics for the dashboard & Prometheus endpoint
+  - Keyed HMAC-SHA256 hash chaining (`prev_hash` -> `entry_hash`) using server secret
+    `AUDIT_HMAC_SECRET` (fail-closed in production if unset)
+  - Concurrency-safe linearizable inserts via `asyncio.Lock` + SQLite `BEGIN IMMEDIATE`
+    or PostgreSQL `pg_advisory_xact_lock` inside a transaction
+  - `verify_integrity()` to detect post-hoc edits, forged hashes, or deleted rows
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import hmac
 import json
+import logging
 import os
 import uuid
 from datetime import datetime, timezone
@@ -23,13 +28,18 @@ from typing import Any
 import aiosqlite
 import asyncpg
 
-_DEFAULT_DB_PATH = "./data/hitl_audit.db"
+logger = logging.getLogger("mcp-hitl.audit")
+
+_DEFAULT_AUDIT_DB_PATH = "./data/hitl_audit.db"
 _REDACT_KEYS = {"password", "token", "secret", "api_key", "apikey", "auth", "credential", "authorization"}
 _GENESIS_HASH = "GENESIS"
+_DEV_FALLBACK_HMAC_KEY = "dev-insecure-audit-hmac-key-set-AUDIT_HMAC_SECRET"
+_PG_AUDIT_LOCK_ID = 918273645
 
 
-def _compute_entry_hash(
+def _compute_entry_hmac(
     *,
+    secret: bytes,
     prev_hash: str,
     request_id: str,
     timestamp: str,
@@ -51,17 +61,47 @@ def _compute_entry_hash(
         approval_state,
         result_status,
     ])
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class AuditLogger:
-    def __init__(self, db_path: str | None = None, database_url: str | None = None):
-        raw_url = database_url if database_url is not None else os.getenv("DATABASE_URL", "")
+    def __init__(
+        self,
+        db_path: str | None = None,
+        database_url: str | None = None,
+        hmac_secret: str | None = None,
+        require_hmac_secret: bool | None = None,
+    ):
+        raw_url = (
+            database_url
+            if database_url is not None
+            else (os.getenv("AUDIT_DATABASE_URL") or os.getenv("DATABASE_URL", ""))
+        )
         self._pg_url = raw_url if raw_url.startswith(("postgres://", "postgresql://")) else None
-        resolved = db_path or os.getenv("SQLITE_DB_PATH", _DEFAULT_DB_PATH)
+        resolved = db_path or os.getenv("AUDIT_SQLITE_DB_PATH") or os.getenv("SQLITE_DB_PATH", _DEFAULT_AUDIT_DB_PATH)
         self._db_path = Path(resolved)
         if not self._pg_url:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        strict = (
+            require_hmac_secret
+            if require_hmac_secret is not None
+            else os.getenv("SERVER_ENVIRONMENT", "development").lower() == "production"
+        )
+        raw_secret = hmac_secret if hmac_secret is not None else os.getenv("AUDIT_HMAC_SECRET", "").strip()
+        if not raw_secret or "your_" in raw_secret:
+            if strict:
+                raise EnvironmentError(
+                    "AUDIT_HMAC_SECRET must be set to a strong secret when SERVER_ENVIRONMENT=production."
+                )
+            logger.warning(
+                "AUDIT_HMAC_SECRET is not set; using development fallback HMAC key. "
+                "Set AUDIT_HMAC_SECRET in production."
+            )
+            raw_secret = _DEV_FALLBACK_HMAC_KEY
+
+        self._hmac_secret = raw_secret.encode("utf-8")
+        self._write_lock = asyncio.Lock()
         self._db: aiosqlite.Connection | None = None
         self._pg_pool: asyncpg.Pool | None = None
 
@@ -102,7 +142,8 @@ class AuditLogger:
                 await conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_final_risk ON audit_log (final_risk)")
             return
 
-        self._db = await aiosqlite.connect(str(self._db_path))
+        self._db = await aiosqlite.connect(str(self._db_path), timeout=30.0)
+        await self._db.execute("PRAGMA journal_mode = WAL")
         await self._db.execute("""
             CREATE TABLE IF NOT EXISTS audit_log (
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -134,16 +175,6 @@ class AuditLogger:
         await self._db.execute("CREATE INDEX IF NOT EXISTS idx_audit_final_risk ON audit_log (final_risk)")
         await self._db.commit()
 
-    async def _last_hash(self) -> str:
-        if self._pg_pool is not None:
-            async with self._pg_pool.acquire() as conn:
-                val = await conn.fetchval("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
-                return val or _GENESIS_HASH
-        assert self._db is not None
-        async with self._db.execute("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1") as cur:
-            row = await cur.fetchone()
-        return (row[0] if row and row[0] else _GENESIS_HASH)
-
     async def log(
         self,
         *,
@@ -159,29 +190,72 @@ class AuditLogger:
         result_summary: str,
         latency_ms: int,
     ) -> str:
-        """Insert one hash-chained immutable audit record. Returns request_id."""
+        """Insert one lock-serialized, HMAC-SHA256 hash-chained audit record."""
         if not self.is_initialized:
             await self.initialize()
 
         request_id = str(uuid.uuid4())
         timestamp = datetime.now(timezone.utc).isoformat()
         arguments_json = json.dumps(_redact(arguments), sort_keys=True)
-        prev_hash = await self._last_hash()
-        entry_hash = _compute_entry_hash(
-            prev_hash=prev_hash,
-            request_id=request_id,
-            timestamp=timestamp,
-            tool_name=tool_name,
-            arguments_json=arguments_json,
-            base_risk=base_risk,
-            final_risk=final_risk,
-            approval_state=approval_state,
-            result_status=result_status,
-        )
 
-        if self._pg_pool is not None:
-            async with self._pg_pool.acquire() as conn:
-                await conn.execute(
+        async with self._write_lock:
+            if self._pg_pool is not None:
+                async with self._pg_pool.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute("SELECT pg_advisory_xact_lock($1)", _PG_AUDIT_LOCK_ID)
+                        prev_hash = (
+                            await conn.fetchval("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+                            or _GENESIS_HASH
+                        )
+                        entry_hash = _compute_entry_hmac(
+                            secret=self._hmac_secret,
+                            prev_hash=prev_hash,
+                            request_id=request_id,
+                            timestamp=timestamp,
+                            tool_name=tool_name,
+                            arguments_json=arguments_json,
+                            base_risk=base_risk,
+                            final_risk=final_risk,
+                            approval_state=approval_state,
+                            result_status=result_status,
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO audit_log (
+                                request_id, approval_id, timestamp, tool_name, arguments_json,
+                                base_risk, final_risk, escalation_reason,
+                                approval_state, approver_id,
+                                result_status, result_summary, latency_ms,
+                                prev_hash, entry_hash
+                            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+                            """,
+                            request_id, approval_id, timestamp, tool_name, arguments_json,
+                            base_risk, final_risk, escalation_reason,
+                            approval_state, approver_id,
+                            result_status, result_summary, latency_ms,
+                            prev_hash, entry_hash,
+                        )
+                return request_id
+
+            assert self._db is not None
+            await self._db.execute("BEGIN IMMEDIATE")
+            try:
+                async with self._db.execute("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1") as cur:
+                    row = await cur.fetchone()
+                prev_hash = row[0] if row and row[0] else _GENESIS_HASH
+                entry_hash = _compute_entry_hmac(
+                    secret=self._hmac_secret,
+                    prev_hash=prev_hash,
+                    request_id=request_id,
+                    timestamp=timestamp,
+                    tool_name=tool_name,
+                    arguments_json=arguments_json,
+                    base_risk=base_risk,
+                    final_risk=final_risk,
+                    approval_state=approval_state,
+                    result_status=result_status,
+                )
+                await self._db.execute(
                     """
                     INSERT INTO audit_log (
                         request_id, approval_id, timestamp, tool_name, arguments_json,
@@ -189,40 +263,24 @@ class AuditLogger:
                         approval_state, approver_id,
                         result_status, result_summary, latency_ms,
                         prev_hash, entry_hash
-                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
-                    request_id, approval_id, timestamp, tool_name, arguments_json,
-                    base_risk, final_risk, escalation_reason,
-                    approval_state, approver_id,
-                    result_status, result_summary, latency_ms,
-                    prev_hash, entry_hash,
+                    (
+                        request_id, approval_id, timestamp, tool_name, arguments_json,
+                        base_risk, final_risk, escalation_reason,
+                        approval_state, approver_id,
+                        result_status, result_summary, latency_ms,
+                        prev_hash, entry_hash,
+                    ),
                 )
+                await self._db.commit()
+            except BaseException:
+                await self._db.rollback()
+                raise
             return request_id
 
-        assert self._db is not None
-        await self._db.execute(
-            """
-            INSERT INTO audit_log (
-                request_id, approval_id, timestamp, tool_name, arguments_json,
-                base_risk, final_risk, escalation_reason,
-                approval_state, approver_id,
-                result_status, result_summary, latency_ms,
-                prev_hash, entry_hash
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                request_id, approval_id, timestamp, tool_name, arguments_json,
-                base_risk, final_risk, escalation_reason,
-                approval_state, approver_id,
-                result_status, result_summary, latency_ms,
-                prev_hash, entry_hash,
-            ),
-        )
-        await self._db.commit()
-        return request_id
-
     async def verify_integrity(self) -> dict[str, Any]:
-        """Recompute the SHA-256 hash chain across all rows to detect tampering."""
+        """Recompute the keyed HMAC-SHA256 hash chain across all rows to detect tampering."""
         if not self.is_initialized:
             await self.initialize()
 
@@ -244,7 +302,8 @@ class AuditLogger:
         for idx, row in enumerate(rows, start=1):
             if row["prev_hash"] != expected_prev:
                 return {"valid": False, "checked_rows": idx, "broken_at_id": row["id"], "reason": "prev_hash mismatch"}
-            recomputed = _compute_entry_hash(
+            recomputed = _compute_entry_hmac(
+                secret=self._hmac_secret,
                 prev_hash=row["prev_hash"],
                 request_id=row["request_id"],
                 timestamp=row["timestamp"],
@@ -255,7 +314,7 @@ class AuditLogger:
                 approval_state=row["approval_state"],
                 result_status=row["result_status"],
             )
-            if row["entry_hash"] != recomputed:
+            if not hmac.compare_digest(row["entry_hash"] or "", recomputed):
                 return {"valid": False, "checked_rows": idx, "broken_at_id": row["id"], "reason": "entry_hash mismatch"}
             expected_prev = row["entry_hash"]
 

@@ -10,7 +10,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import pytest
-from src.adapters.database_adapter import DatabaseAdapter
+from src.adapters.database_adapter import DatabaseAdapter, DryRunError
 from src.adapters.pipeline import run_governed_tool
 from src.audit.logger import AuditLogger, _redact
 from src.hitl.approval_manager import ApprovalManager, ApprovalState
@@ -33,9 +33,17 @@ class TestAuditLogger:
         assert redacted["nested"]["ok"] == "visible"
         assert redacted["items"][0]["token"] == "***REDACTED***"
 
-    async def test_log_filter_and_stats(self, tmp_path):
+    async def test_log_filter_stats_and_hmac_secret_requirement(self, tmp_path):
+        # Production mode requires AUDIT_HMAC_SECRET (fail closed)
+        with pytest.raises(EnvironmentError, match="AUDIT_HMAC_SECRET"):
+            AuditLogger(
+                db_path=str(tmp_path / "strict.db"),
+                hmac_secret="",
+                require_hmac_secret=True,
+            )
+
         db_file = tmp_path / "audit.db"
-        logger = AuditLogger(db_path=str(db_file))
+        logger = AuditLogger(db_path=str(db_file), hmac_secret="test-hmac-secret")
         await logger.initialize()
 
         await logger.log(
@@ -69,7 +77,6 @@ class TestAuditLogger:
 
         all_rows = await logger.recent()
         assert len(all_rows) == 2
-        # Verify token was redacted before SQLite persistence
         select_row = [r for r in all_rows if r["tool_name"] == "database_select"][0]
         assert json.loads(select_row["arguments_json"])["token"] == "***REDACTED***"
 
@@ -78,6 +85,7 @@ class TestAuditLogger:
         assert stats["auto_approved"] == 1
         assert stats["rejected"] == 1
         assert stats["high_risk"] == 1
+        assert (await logger.verify_integrity())["valid"] is True
         await logger.close()
 
 
@@ -92,7 +100,6 @@ class TestApprovalManager:
     async def test_web_future_approve_and_reject(self):
         mgr = ApprovalManager(RiskClassifier(), timeout_seconds=5, mode="web")
 
-        # Launch a suspended HIGH-risk tool call and resolve it asynchronously
         task = asyncio.create_task(
             mgr.evaluate("github_merge_pull_request", {"owner": "o", "repo": "r", "pull_number": 7})
         )
@@ -102,7 +109,7 @@ class TestApprovalManager:
         assert len(pending) == 1
         aid = pending[0].approval_id
 
-        assert mgr.resolve(aid, approved=True, reason="LGTM", approver_id="alice") is True
+        assert await mgr.resolve(aid, approved=True, reason="LGTM", approver_id="alice") is True
         state, reason, _, resolved_id = await task
         assert state == ApprovalState.APPROVED
         assert resolved_id == aid
@@ -119,7 +126,7 @@ class TestApprovalManager:
 
 
 class TestDatabaseAndPipeline:
-    async def test_database_adapter_read_only_and_write(self, tmp_path):
+    async def test_database_adapter_read_only_limit_and_fail_closed_dry_run(self, tmp_path):
         db = DatabaseAdapter(db_path=str(tmp_path / "app.db"))
         tables = await db.list_tables()
         assert "notes" in tables
@@ -127,17 +134,28 @@ class TestDatabaseAndPipeline:
         res = await db.execute_select("SELECT title FROM notes", max_rows=10)
         assert res["row_count"] == 1
         assert res["rows"][0][0] == "Welcome"
+        assert res["truncated"] is False
+
+        # SQL-level LIMIT enforcement & truncated flag
+        await db.execute_write("INSERT INTO notes (title, content) VALUES ('Second', 'Body')")
+        bounded = await db.execute_select("SELECT title FROM notes", max_rows=1)
+        assert bounded["row_count"] == 1
+        assert bounded["truncated"] is True
 
         # Read-only pragma blocks writes even if query reaches execute_select
         with pytest.raises(RuntimeError):
             await db.execute_select("INSERT INTO notes (title) VALUES ('bad')")
 
-        write_res = await db.execute_write("INSERT INTO notes (title, content) VALUES ('New', 'Body')")
-        assert write_res["rows_affected"] == 1
+        # Fail-closed dry-run raises DryRunError on invalid table
+        with pytest.raises(DryRunError):
+            await db.estimate_affected_rows("DELETE FROM non_existent_table")
 
-    async def test_pipeline_error_sanitization_and_audit(self, tmp_path):
+    async def test_pipeline_error_sanitization_and_split_dbs(self, tmp_path):
+        audit_db = tmp_path / "audit.db"
+        biz_db = tmp_path / "business.db"
         server = create_mcp_server(
-            db_path=str(tmp_path / "pipe.db"),
+            db_path=str(audit_db),
+            business_db_path=str(biz_db),
             hitl_mode="web",
             timeout_seconds=5,
             enable_dashboard=False,
@@ -159,4 +177,6 @@ class TestDatabaseAndPipeline:
         rows = await server.audit_logger.recent()
         assert len(rows) == 1
         assert rows[0]["result_status"] == "ERROR"
+        # Confirm audit DB and business DB are physically separate files
+        assert server.audit_logger._db_path != server.database_adapter._path
         await server.audit_logger.close()

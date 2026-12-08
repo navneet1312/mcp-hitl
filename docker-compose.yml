@@ -5,13 +5,14 @@ services:
     environment:
       POSTGRES_USER: hitl
       POSTGRES_PASSWORD: hitl_dev_password
-      POSTGRES_DB: hitl_governance
+      POSTGRES_DB: hitl_business
     ports:
       - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
+      - ./src/audit/init_pg.sql:/docker-entrypoint-initdb.d/init_pg.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U hitl -d hitl_governance"]
+      test: ["CMD-SHELL", "pg_isready -U hitl -d hitl_business"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -36,15 +37,19 @@ services:
       redis:
         condition: service_healthy
     environment:
+      SERVER_ENVIRONMENT: ${SERVER_ENVIRONMENT:-production}
       MCP_TRANSPORT: http
       MCP_HTTP_HOST: 0.0.0.0
       MCP_HTTP_PORT: 8000
+      MCP_HTTP_AUTH_TOKEN: ${MCP_HTTP_AUTH_TOKEN:-change-me-mcp-token}
       HITL_MODE: web
       ENABLE_DASHBOARD: "true"
       DASHBOARD_HOST: 0.0.0.0
       DASHBOARD_PORT: 8080
-      DASHBOARD_AUTH_TOKEN: ${DASHBOARD_AUTH_TOKEN:-change-me-in-production}
-      DATABASE_URL: postgresql://hitl:hitl_dev_password@postgres:5432/hitl_governance
+      DASHBOARD_AUTH_TOKEN: ${DASHBOARD_AUTH_TOKEN:-change-me-dashboard-token}
+      AUDIT_HMAC_SECRET: ${AUDIT_HMAC_SECRET:-change-me-audit-hmac-secret}
+      TARGET_DATABASE_URL: postgresql://hitl:hitl_dev_password@postgres:5432/hitl_business
+      AUDIT_DATABASE_URL: postgresql://hitl:hitl_dev_password@postgres:5432/hitl_audit
       REDIS_URL: redis://redis:6379/0
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       NOTION_TOKEN: ${NOTION_TOKEN:-}

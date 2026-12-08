@@ -77,19 +77,22 @@ def create_dashboard_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        pending = await approval_manager.list_pending_dicts()
         return {
             "status": "ok",
             "hitl_mode": approval_manager.mode,
             "state_backend": approval_manager.state_backend,
-            "pending_count": len(approval_manager.get_pending_requests()),
+            "pending_count": len(pending),
             "slack_configured": slack.is_configured,
+            "slack_webhook_enabled": bool(slack._signing_secret and "your_" not in slack._signing_secret),
             "auth_enabled": bool(configured_token),
         }
 
     @app.get("/metrics", response_class=PlainTextResponse)
     async def prometheus_metrics() -> str:
         stats = await audit_logger.stats()
-        pending_count = len(approval_manager.get_pending_requests())
+        pending = await approval_manager.list_pending_dicts()
+        pending_count = len(pending)
         lines = [
             "# HELP hitl_tool_calls_total Total governed tool calls recorded in audit log.",
             "# TYPE hitl_tool_calls_total counter",
@@ -116,8 +119,8 @@ def create_dashboard_app(
 
     @app.get("/api/pending")
     async def list_pending(_: str | None = Depends(require_auth)) -> dict[str, Any]:
-        pending = [r.to_dict() for r in approval_manager.get_pending_requests()]
-        recent_requests = [r.to_dict() for r in approval_manager.get_all_requests()[:20]]
+        pending = await approval_manager.list_pending_dicts()
+        recent_requests = await approval_manager.list_recent_dicts(20)
         return {"pending": pending, "recent": recent_requests}
 
     @app.post("/api/pending/{approval_id}/approve")
@@ -128,7 +131,7 @@ def create_dashboard_app(
     ) -> dict[str, Any]:
         payload = body or DecisionPayload()
         approver = verified_operator or payload.approver_id or "web_operator"
-        ok = approval_manager.resolve(
+        ok = await approval_manager.resolve(
             approval_id,
             approved=True,
             reason=payload.reason,
@@ -146,7 +149,7 @@ def create_dashboard_app(
     ) -> dict[str, Any]:
         payload = body or DecisionPayload()
         approver = verified_operator or payload.approver_id or "web_operator"
-        ok = approval_manager.resolve(
+        ok = await approval_manager.resolve(
             approval_id,
             approved=False,
             reason=payload.reason or "Rejected via Web Dashboard.",
@@ -179,14 +182,18 @@ def create_dashboard_app(
 
     @app.post("/slack/interactions")
     async def slack_interactions(request: Request) -> dict[str, Any]:
-        """Handle Slack Block Kit button clicks (Approve / Reject)."""
-        raw_body = await request.body()
+        """Handle Slack Block Kit button clicks (fail-closed if signing secret unset)."""
+        if not slack._signing_secret or "your_" in slack._signing_secret:
+            raise HTTPException(
+                status_code=503,
+                detail="Slack webhook disabled: SLACK_SIGNING_SECRET is not configured.",
+            )
 
-        if slack._signing_secret:
-            ts = request.headers.get("X-Slack-Request-Timestamp", "")
-            sig = request.headers.get("X-Slack-Signature", "")
-            if not slack.verify_signature(ts, sig, raw_body):
-                raise HTTPException(status_code=401, detail="Invalid Slack signature.")
+        raw_body = await request.body()
+        ts = request.headers.get("X-Slack-Request-Timestamp", "")
+        sig = request.headers.get("X-Slack-Signature", "")
+        if not slack.verify_signature(ts, sig, raw_body):
+            raise HTTPException(status_code=401, detail="Invalid Slack signature.")
 
         form = await request.form()
         raw_payload = form.get("payload")
@@ -205,7 +212,7 @@ def create_dashboard_app(
 
         approved = action_id == "hitl_approve"
         reason = f"{'Approved' if approved else 'Rejected'} in Slack by @{user}."
-        ok = approval_manager.resolve(
+        ok = await approval_manager.resolve(
             approval_id,
             approved=approved,
             reason=reason,

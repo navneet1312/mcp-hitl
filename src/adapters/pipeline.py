@@ -43,7 +43,12 @@ async def run_governed_tool(
 
     if state in (ApprovalState.REJECTED, ApprovalState.EXPIRED):
         latency_ms = int((time.monotonic() - start_ms) * 1000)
-        approver_id = "system_timeout" if state == ApprovalState.EXPIRED else "human_operator"
+        req = mcp.approval_manager._requests.get(approval_id) if approval_id else None
+        approver_id = (
+            req.approver_id
+            if req and req.approver_id
+            else ("system_timeout" if state == ApprovalState.EXPIRED else "human_operator")
+        )
         request_id = await mcp.audit_logger.log(
             tool_name=tool_name,
             arguments=arguments,

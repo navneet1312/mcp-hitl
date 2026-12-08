@@ -1,6 +1,6 @@
 """
 End-to-End tests for the FastAPI HITL Dashboard, Slack Interactivity Webhook,
-and FastMCP Client <-> Server tool execution.
+and FastMCP Client <-> Server tool execution (with server-bound environments).
 """
 import asyncio
 import hashlib
@@ -32,12 +32,10 @@ class TestWebDashboardAndSlackWebhook:
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # Home page renders
             home = await client.get("/")
             assert home.status_code == 200
             assert "MCP Human-in-the-Loop Governance Dashboard" in home.text
 
-            # Trigger a pending approval
             eval_task = asyncio.create_task(
                 manager.evaluate("database_write", {"query": "INSERT INTO notes (title) VALUES ('x')", "environment": "production"})
             )
@@ -50,7 +48,6 @@ class TestWebDashboardAndSlackWebhook:
             assert pending_list[0]["risk_tier"] == "HIGH"
             aid = pending_list[0]["approval_id"]
 
-            # Approve via REST API
             approve_resp = await client.post(
                 f"/api/pending/{aid}/approve",
                 json={"reason": "Verified migration", "approver_id": "lead_eng"},
@@ -62,7 +59,20 @@ class TestWebDashboardAndSlackWebhook:
 
         await audit.close()
 
-    async def test_slack_webhook_hmac_verification_and_rejection(self, tmp_path):
+    async def test_slack_webhook_fails_closed_without_secret_and_verifies_hmac(self, tmp_path):
+        # 1. Fail closed (503) when SLACK_SIGNING_SECRET is unset
+        unconfigured_notifier = SlackApprovalNotifier(signing_secret="")
+        mgr_unconf = ApprovalManager(RiskClassifier(), timeout_seconds=5, mode="web", slack_notifier=unconfigured_notifier)
+        audit_unconf = AuditLogger(db_path=str(tmp_path / "slack_unconf.db"))
+        await audit_unconf.initialize()
+        app_unconf = create_dashboard_app(mgr_unconf, audit_unconf, slack_notifier=unconfigured_notifier)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_unconf), base_url="http://test") as client:
+            res_503 = await client.post("/slack/interactions", data={"payload": "{}"})
+            assert res_503.status_code == 503
+        await audit_unconf.close()
+
+        # 2. Verify HMAC-SHA256 when secret is set
         secret = "test_signing_secret_123"
         notifier = SlackApprovalNotifier(signing_secret=secret)
         manager = ApprovalManager(RiskClassifier(), timeout_seconds=5, mode="web", slack_notifier=notifier)
@@ -85,9 +95,7 @@ class TestWebDashboardAndSlackWebhook:
         ts = str(int(time.time()))
         sig = "v0=" + hmac.new(secret.encode(), f"v0:{ts}:".encode() + body, hashlib.sha256).hexdigest()
 
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # Invalid signature must be rejected with 401
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             bad_resp = await client.post(
                 "/slack/interactions",
                 content=body,
@@ -95,7 +103,6 @@ class TestWebDashboardAndSlackWebhook:
             )
             assert bad_resp.status_code == 401
 
-            # Valid signature resolves the pending request as REJECTED
             ok_resp = await client.post(
                 "/slack/interactions",
                 content=body,
@@ -111,15 +118,15 @@ class TestWebDashboardAndSlackWebhook:
 
 
 class TestMcpEndToEnd:
-    async def test_mcp_client_lists_all_15_tools_and_executes_governed_flow(self, tmp_path):
-        db_file = str(tmp_path / "e2e.db")
-        # Ensure DatabaseAdapter uses the same temp DB
-        os.environ["SQLITE_DB_PATH"] = db_file
-        import src.tools.database_tools as db_tools
-        db_tools._adapter = None
+    async def test_mcp_client_lists_all_15_tools_and_enforces_server_bound_env(self, tmp_path):
+        audit_db = str(tmp_path / "e2e_audit.db")
+        biz_db = str(tmp_path / "e2e_business.db")
 
         server = create_mcp_server(
-            db_path=db_file,
+            db_path=audit_db,
+            business_db_path=biz_db,
+            environment="development",
+            hmac_secret="e2e-shared-hmac-secret",
             hitl_mode="web",
             timeout_seconds=5,
             enable_dashboard=False,
@@ -127,21 +134,18 @@ class TestMcpEndToEnd:
 
         async with Client(server) as client:
             tools = await client.list_tools()
-            tool_names = {t.name for t in tools}
-            assert len(tool_names) == 15
-            assert {
-                "github_list_branches",
-                "database_select",
-                "database_write",
-                "notion_read_page",
-                "slack_post_message",
-                "aws_terminate_ec2_instance",
-            }.issubset(tool_names)
+            tool_map = {t.name: t for t in tools}
+            assert len(tool_map) == 15
+            # Verify LLM schema no longer exposes `environment` on DB/AWS tools
+            assert "environment" not in tool_map["database_select"].inputSchema.get("properties", {})
+            assert "environment" not in tool_map["database_write"].inputSchema.get("properties", {})
+            assert "environment" not in tool_map["aws_describe_ec2_instances"].inputSchema.get("properties", {})
+            assert "environment" not in tool_map["aws_terminate_ec2_instance"].inputSchema.get("properties", {})
 
-            # 1. LOW-risk database_select auto-executes
+            # 1. LOW-risk database_select auto-executes on dev server
             sel = await client.call_tool(
                 "database_select",
-                {"query": "SELECT title FROM notes", "environment": "development", "max_rows": 10},
+                {"query": "SELECT title FROM notes", "max_rows": 10},
             )
             sel_data = json.loads(sel.content[0].text)
             assert sel_data["success"] is True
@@ -151,7 +155,7 @@ class TestMcpEndToEnd:
             # 2. Invalid SQL rejected at Stage 2 without touching DB
             bad = await client.call_tool(
                 "database_select",
-                {"query": "DROP TABLE notes", "environment": "development"},
+                {"query": "DROP TABLE notes"},
             )
             bad_data = json.loads(bad.content[0].text)
             assert bad_data["success"] is False
@@ -163,7 +167,6 @@ class TestMcpEndToEnd:
                     "database_write",
                     {
                         "query": "INSERT INTO notes (title, content) VALUES ('E2E', 'Approved row')",
-                        "environment": "development",
                         "affected_rows_estimate": 1,
                     },
                 )
@@ -171,7 +174,7 @@ class TestMcpEndToEnd:
             await asyncio.sleep(0.05)
             pending = server.approval_manager.get_pending_requests()
             assert len(pending) == 1
-            server.approval_manager.resolve(
+            await server.approval_manager.resolve(
                 pending[0].approval_id, approved=True, reason="Approved in E2E test", approver_id="tester"
             )
             write_res = await write_task
@@ -179,9 +182,34 @@ class TestMcpEndToEnd:
             assert write_data["success"] is True
             assert write_data["approval_state"] == "APPROVED"
 
-        # Verify audit trail recorded both AUTO_APPROVED and APPROVED calls
-        audit_check = AuditLogger(db_path=db_file)
+        # 4. Server bound to PRODUCTION forces HIGH-risk approval on database_select
+        prod_server = create_mcp_server(
+            db_path=audit_db,
+            business_db_path=biz_db,
+            environment="production",
+            hmac_secret="e2e-shared-hmac-secret",
+            hitl_mode="web",
+            timeout_seconds=5,
+            enable_dashboard=False,
+        )
+        async with Client(prod_server) as prod_client:
+            prod_task = asyncio.create_task(
+                prod_client.call_tool("database_select", {"query": "SELECT title FROM notes"})
+            )
+            await asyncio.sleep(0.05)
+            prod_pending = prod_server.approval_manager.get_pending_requests()
+            assert len(prod_pending) == 1
+            assert prod_pending[0].risk_result.risk_tier.value == "HIGH"
+            await prod_server.approval_manager.resolve(
+                prod_pending[0].approval_id, approved=False, reason="Prod freeze", approver_id="sre"
+            )
+            prod_data = json.loads((await prod_task).content[0].text)
+            assert prod_data["success"] is False
+            assert prod_data["risk_tier"] == "HIGH"
+
+        audit_check = AuditLogger(db_path=audit_db, hmac_secret="e2e-shared-hmac-secret")
         await audit_check.initialize()
         rows = await audit_check.recent()
-        assert len(rows) == 2
+        assert len(rows) == 3
+        assert (await audit_check.verify_integrity())["valid"] is True
         await audit_check.close()
