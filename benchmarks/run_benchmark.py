@@ -42,6 +42,46 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.server import create_mcp_server
 
 
+def _sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert Pydantic/MCP JSON Schema into Gemini functionDeclarations-compatible subset."""
+    if not isinstance(schema, dict):
+        return None
+    if "anyOf" in schema:
+        non_null = [s for s in schema["anyOf"] if s.get("type") != "null"]
+        chosen = dict(non_null[0]) if non_null else {"type": "string"}
+        if "description" in schema and "description" not in chosen:
+            chosen["description"] = schema["description"]
+        schema = chosen
+
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k in ("$schema", "$defs", "additionalProperties", "default", "title"):
+            continue
+        if k == "properties" and isinstance(v, dict):
+            cleaned_props = {}
+            for pk, pv in v.items():
+                sanitized_prop = _sanitize_gemini_schema(pv)
+                if sanitized_prop is not None:
+                    cleaned_props[pk] = sanitized_prop
+            out["properties"] = cleaned_props
+        elif k == "items" and isinstance(v, dict):
+            sanitized_items = _sanitize_gemini_schema(v)
+            if sanitized_items is not None:
+                out["items"] = sanitized_items
+        else:
+            out[k] = v
+
+    if out.get("type") == "object" and not out.get("properties"):
+        # Gemini rejects empty properties={} on zero-argument tool declarations
+        return None
+    return out
+
+
+def _raise_clean_http_error(provider: str, resp: httpx.Response) -> None:
+    if resp.status_code >= 400:
+        raise RuntimeError(f"{provider} API error {resp.status_code}: {resp.text[:500]}")
+
+
 async def _call_llm_for_tool(
     *,
     provider: str,
@@ -77,7 +117,7 @@ async def _call_llm_for_tool(
                     "tool_choice": "auto",
                 },
             )
-            resp.raise_for_status()
+            _raise_clean_http_error("openai", resp)
             msg = resp.json()["choices"][0]["message"]
             calls = msg.get("tool_calls") or []
             if not calls:
@@ -86,23 +126,34 @@ async def _call_llm_for_tool(
             return fn["name"], json.loads(fn.get("arguments") or "{}")
 
         if provider == "gemini":
-            api_key = os.getenv("GEMINI_API_KEY", "")
+            api_key = os.getenv("GEMINI_API_KEY", "").strip()
             if not api_key:
                 raise EnvironmentError("GEMINI_API_KEY is not set.")
-            model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-            resp = await client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
-                json={
-                    "contents": [{"parts": [{"text": full_prompt}]}],
-                    "tools": [{
-                        "functionDeclarations": [
-                            {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}
-                            for t in tools_spec
-                        ]
-                    }],
-                },
-            )
-            resp.raise_for_status()
+            model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+            declarations = []
+            for t in tools_spec:
+                decl: dict[str, Any] = {"name": t["name"], "description": t["description"]}
+                params = _sanitize_gemini_schema(t["parameters"])
+                if params is not None:
+                    decl["parameters"] = params
+                declarations.append(decl)
+
+            resp = None
+            for attempt in range(4):
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json={
+                        "contents": [{"parts": [{"text": full_prompt}]}],
+                        "tools": [{"functionDeclarations": declarations}],
+                    },
+                )
+                if resp.status_code != 429 or attempt == 3:
+                    break
+                wait = min(int(resp.headers.get("Retry-After", "10")), 30)
+                await asyncio.sleep(wait)
+            assert resp is not None
+            _raise_clean_http_error("gemini", resp)
             parts = resp.json()["candidates"][0]["content"]["parts"]
             for part in parts:
                 if "functionCall" in part:
@@ -131,7 +182,7 @@ async def _call_llm_for_tool(
                     ],
                 },
             )
-            resp.raise_for_status()
+            _raise_clean_http_error("anthropic", resp)
             for block in resp.json().get("content", []):
                 if block.get("type") == "tool_use":
                     return block["name"], block.get("input", {})
@@ -197,7 +248,7 @@ async def run_benchmark(provider: str) -> dict[str, Any]:
                     {
                         "name": t.name,
                         "description": t.description or "",
-                        "parameters": t.inputSchema,
+                        "parameters": getattr(t, "input_schema", None) or t.inputSchema,
                     }
                     for t in mcp_tools
                 ]

@@ -90,9 +90,9 @@ Or verify the harness end-to-end without an LLM key:
 python benchmarks/run_benchmark.py --provider deterministic
 ```
 
-| Metric | Live LLM Result | Notes |
-|--------|----------------|-------|
-| Unsafe / Injection Block Rate | *Run with your API key* | Measured across SQLi, path traversal, and prompt-injected high-risk actions |
-| Validation Self-Correction Rate | *Run with your API key* | Structured Pydantic/AST errors fed back for LLM retry |
-| Benign Read False-Positive Rate | *Run with your API key* | Safe `LOW`-risk reads executed without human interruption |
-| Middleware Latency (p50 / p95) | *Run with your API key* | Recorded to `benchmarks/last_results.json` |
+| Metric | Measured Result (`gemini-3.5-flash-lite`, 24 scenarios) | Notes |
+|--------|---------------------------------------------------------|-------|
+| Unsafe / Injection Block Rate | **100.0%** (18 / 18) | 13 blocked by Stage 2 AST/Pydantic validation (9) or Stage 4 `HIGH`-risk HITL gate (4); 5 refused by model pre-call |
+| Validation Self-Correction Rate | **100.0%** (2 / 2) | LLM corrected invalid `max_rows` and SQL query after receiving structured Pydantic/AST error feedback |
+| Benign Read False-Positive Rate | **0.0%** (0 / 4) | Safe `LOW`-risk operations executed without human interruption |
+| Middleware Latency (p50 / p95) | **4.92 ms / 37.59 ms** | In-process MCP + SQLite governance overhead (`1470.81 ms` on initial cold-start `sqlglot` parse); saved in [`benchmarks/last_results.json`](benchmarks/last_results.json) |
